@@ -1,0 +1,397 @@
+"""
+docx_diff.comparer --- Core comparison engine.
+
+Compares two python-docx Document objects, aligns paragraphs using
+smart fuzzy matching with look-ahead, then applies tracked changes
+(w:ins / w:del) via the docx-revisions library.
+
+Character-level diff inside matching paragraphs is computed with
+difflib.SequenceMatcher and applied right-to-left so offsets stay valid.
+"""
+
+from __future__ import annotations
+
+import difflib
+import datetime as dt
+from pathlib import Path
+from typing import List, Tuple, Optional
+
+from docx import Document as DocumentOpen
+from docx.document import Document as _DocumentClass
+from docx.table import Table as _Table, _Cell
+from docx.text.paragraph import Paragraph
+
+import docx_revisions  # noqa: F401
+from docx_revisions import RevisionParagraph
+from docx_revisions._helpers import revision_attrs, next_revision_id
+from docx.oxml.parser import OxmlElement
+
+# ---------------------------------------------------------------------------
+#  Constants
+# ---------------------------------------------------------------------------
+
+DEFAULT_AUTHOR="Compare Tool"
+SIMILARITY_THRESHOLD = 0.4  # min ratio to treat as a matching pair
+
+# ---------------------------------------------------------------------------
+#  Entry-point API
+# ---------------------------------------------------------------------------
+
+
+def compare_documents_to(
+    old_path: str | Path,
+    new_path: str | Path,
+    output_path: str | Path,
+    author: str = DEFAULT_AUTHOR,
+) -> None:
+    """Compare old_path to new_path and save the result (with tracked
+    changes applied to the old document) to output_path."""
+    old_doc = DocumentOpen(str(old_path))
+    new_doc = DocumentOpen(str(new_path))
+    _diff_document(old_doc, new_doc, author=author)
+    old_doc.save(str(output_path))
+
+
+def compare_documents(
+    old_path: str | Path,
+    new_path: str | Path,
+    author: str = DEFAULT_AUTHOR,
+) -> str:
+    """Compare two documents and save the diff alongside the old file.
+    Returns the output path."""
+    output_name = f"{Path(old_path).stem}.compared.docx"
+    output_path = Path(old_path).parent / output_name
+    compare_documents_to(old_path, new_path, output_path, author=author)
+    return str(output_path)
+
+# ---------------------------------------------------------------------------
+#  Document-level diff
+# ---------------------------------------------------------------------------
+
+
+def _diff_document(
+    old_doc: _DocumentClass,
+    new_doc: _DocumentClass,
+    author: str = DEFAULT_AUTHOR,
+) -> None:
+    """Apply tracked changes to old_doc to reflect new_doc."""
+    # body paragraphs
+    _align_and_diff_paragraphs(list(old_doc.paragraphs), list(new_doc.paragraphs), old_doc, author)
+    # tables
+    old_tables = list(old_doc.tables)
+    new_tables = list(new_doc.tables)
+    for t_idx in range(max(len(old_tables), len(new_tables))):
+        if t_idx < len(old_tables) and t_idx < len(new_tables):
+            _diff_table(old_tables[t_idx], new_tables[t_idx], author)
+        elif t_idx < len(old_tables):
+            _mark_table_deleted(old_tables[t_idx], author)
+
+# ---------------------------------------------------------------------------
+#  Smart paragraph alignment (fuzzy + look-ahead)
+# ---------------------------------------------------------------------------
+
+
+def _similarity(a: str, b: str) -> float:
+    """Return similarity with short-string prefix/suffix boost."""
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    if len(shorter) >= 2:
+        if longer.startswith(shorter) or longer.endswith(shorter):
+            return 0.85
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _align_and_diff_paragraphs(
+    old_paras: List[Paragraph],
+    new_paras: List[Paragraph],
+    old_doc: _DocumentClass,
+    author: str,
+) -> None:
+    """Align paragraphs with look-ahead for insertions/deletions."""
+    orig_old_len = len(old_paras)
+    i = 0
+    j = 0
+
+    while i < orig_old_len and j < len(new_paras):
+        ot = old_paras[i].text
+        nt = new_paras[j].text
+        if ot == nt:
+            i += 1
+            j += 1
+            continue
+        sim = _similarity(ot, nt)
+        if sim >= SIMILARITY_THRESHOLD:
+            if ot != nt:
+                rp = RevisionParagraph.from_paragraph(old_paras[i])
+                _apply_char_diff_to_paragraph(rp, ot, nt, author)
+            i += 1
+            j += 1
+        elif (j + 1 < len(new_paras)
+              and _similarity(ot, new_paras[j + 1].text) >= SIMILARITY_THRESHOLD):
+            _insert_paragraph_after(old_paras,
+                                    old_paras[i - 1] if i > 0 else None,
+                                    new_paras[j].text, author)
+            j += 1
+        elif (i + 1 < orig_old_len
+              and _similarity(old_paras[i + 1].text, nt) >= SIMILARITY_THRESHOLD):
+            _mark_paragraph_deleted(old_paras[i], author)
+            i += 1
+        else:
+            _mark_paragraph_deleted(old_paras[i], author)
+            _insert_paragraph_after(old_paras, old_paras[i], nt, author)
+            i += 1
+            j += 1
+
+    while i < orig_old_len:
+        if old_paras[i].text:
+            _mark_paragraph_deleted(old_paras[i], author)
+        i += 1
+    # Track the last original paragraph for placing extras at end
+    last_ref = old_paras[orig_old_len - 1] if orig_old_len > 0 else None
+    while j < len(new_paras):
+        inserted = _insert_paragraph_after(old_paras, last_ref,
+                                           new_paras[j].text, author)
+        if inserted is not None:
+            last_ref = inserted
+        j += 1
+
+# ---------------------------------------------------------------------------
+#  Per-paragraph character-level diff
+# ---------------------------------------------------------------------------
+
+
+def _apply_char_diff_to_paragraph(
+    rp: RevisionParagraph,
+    old_text: str,
+    new_text: str,
+    author: str,
+) -> None:
+    """Apply character-level diff as tracked changes."""
+    if not old_text and not new_text:
+        return
+    if not old_text:
+        _safe_call(rp.add_tracked_insertion, text=new_text, author=author)
+        return
+    if not new_text:
+        _safe_call(rp.add_tracked_deletion, start=0, end=len(old_text), author=author)
+        return
+    matcher = difflib.SequenceMatcher(None, old_text, new_text)
+    opcodes = matcher.get_opcodes()
+    merged = _merge_insertions(opcodes, old_text, new_text)
+    for tag, i1, i2, ins_txt in reversed(merged):
+        if tag == "equal":
+            continue
+        elif tag == "delete":
+            _safe_call(rp.add_tracked_deletion, start=i1, end=i2, author=author)
+        elif tag == "replace":
+            _safe_call(rp.replace_tracked_at, start=i1, end=i2, replace_text=ins_txt, author=author)
+        elif tag == "insert":
+            if i1 >= len(old_text):
+                _safe_call(rp.add_tracked_insertion, text=ins_txt, author=author)
+            else:
+                _safe_call(rp.replace_tracked_at, start=i1, end=i1 + 1, replace_text=ins_txt + old_text[i1], author=author)
+
+
+def _safe_call(fn, **kwargs):
+    try:
+        fn(**kwargs)
+    except (ValueError, IndexError, TypeError, AttributeError):
+        pass
+
+
+def _merge_insertions(
+    opcodes: List[Tuple[str, int, int, int, int]],
+    old_text: str,
+    new_text: str,
+) -> List[Tuple[str, int, int, str]]:
+    """Merge pure-insert opcodes into adjacent equal/replace ranges."""
+    result: List[Tuple[str, int, int, str]] = []
+    i, n = 0, len(opcodes)
+    while i < n:
+        tag, i1, i2, j1, j2 = opcodes[i]
+        if tag == "equal":
+            result.append(("equal", i1, i2, ""))
+        elif tag == "delete":
+            result.append(("delete", i1, i2, ""))
+        elif tag == "replace":
+            result.append(("replace", i1, i2, new_text[j1:j2]))
+        elif tag == "insert":
+            ins_txt = new_text[j1:j2]
+            if i + 1 < n:
+                ntag, ni1, ni2, nj1, nj2 = opcodes[i + 1]
+                if ntag == "equal" and ni2 - ni1 > 0:
+                    fc = new_text[nj1:nj1 + 1]
+                    result.append(("replace", ni1, ni1 + 1, ins_txt + fc))
+                    if nj2 - (nj1 + 1) > 0:
+                        result.append(("equal", ni1 + 1, ni2, ""))
+                    i += 2; continue
+                elif ntag == "replace":
+                    _, _, _, rj1, rj2 = opcodes[i + 1]
+                    result.append(("replace", ni1, ni2, ins_txt + new_text[rj1:rj2]))
+                    i += 2; continue
+                elif ntag == "delete":
+                    _, di1, di2, _, _ = opcodes[i + 1]
+                    result.append(("replace", di1, di2, ins_txt))
+                    i += 2; continue
+            result.append(("insert", i1, i2, ins_txt))
+        i += 1
+    return result
+
+# ---------------------------------------------------------------------------
+#  Paragraph-level operations
+# ---------------------------------------------------------------------------
+
+
+def _mark_paragraph_deleted(para: Paragraph, author: str) -> None:
+    text = para.text
+    if not text:
+        return
+    try:
+        rp = RevisionParagraph.from_paragraph(para)
+        rp.add_tracked_deletion(start=0, end=len(text), author=author)
+    except (ValueError, Exception):
+        pass
+
+
+def _insert_paragraph_after(
+    old_paras: List[Paragraph],
+    after_para: Paragraph | None,
+    text: str,
+    author: str,
+) -> Paragraph | None:
+    if not text:
+        return None
+    body = _get_document_body(after_para) if after_para else None
+    new_para = _get_or_create_doc(after_para).add_paragraph(text)
+    new_p = new_para._p
+    if body is not None and after_para is not None:
+        ref_p = after_para._p
+        body.remove(new_p)
+        try:
+            ref_idx = list(body).index(ref_p)
+            body.insert(ref_idx + 1, new_p)
+        except ValueError:
+            body.append(new_p)
+    _wrap_para_runs_in_insertion(new_para, author)
+    old_paras.append(new_para)
+    return new_para
+
+
+def _get_document_body(para: Paragraph | None):
+    if para is None:
+        return None
+    from docx.oxml.ns import qn
+    elem = para._p
+    while elem is not None:
+        parent = elem.getparent()
+        if parent is not None and parent.tag == qn("w:body"):
+            return parent
+        elem = parent
+    return None
+
+
+def _get_or_create_doc(para: Paragraph | None):
+    if para is None:
+        from docx import Document
+        return Document()
+    return para.part.document
+
+
+def _wrap_para_runs_in_insertion(para: Paragraph, author: str) -> None:
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    p = para._p
+    rev_id = next_revision_id(p)
+    for child in list(p):
+        tag = child.tag
+        if tag.endswith("}r") or tag.endswith("}hyperlink"):
+            ins = OxmlElement("w:ins", attrs=revision_attrs(rev_id, author, now))
+            rev_id += 1
+            idx = list(p).index(child)
+            p.insert(idx, ins)
+            ins.append(p[idx + 1])
+
+# ---------------------------------------------------------------------------
+#  Table diff
+# ---------------------------------------------------------------------------
+
+
+def _diff_table(old_table: _Table, new_table: _Table, author: str) -> None:
+    old_rows = list(old_table.rows)
+    new_rows = list(new_table.rows)
+    for r_idx in range(max(len(old_rows), len(new_rows))):
+        if r_idx < len(old_rows) and r_idx < len(new_rows):
+            old_cells = list(old_rows[r_idx].cells)
+            new_cells = list(new_rows[r_idx].cells)
+            for c_idx in range(max(len(old_cells), len(new_cells))):
+                if c_idx < len(old_cells) and c_idx < len(new_cells):
+                    _diff_cell(old_cells[c_idx], new_cells[c_idx], author)
+                elif c_idx < len(old_cells):
+                    _mark_cell_deleted(old_cells[c_idx], author)
+                else:
+                    _mark_cell_inserted(new_cells[c_idx], author)
+        elif r_idx < len(old_rows):
+            for cell in old_rows[r_idx].cells:
+                _mark_cell_deleted(cell, author)
+        else:
+            _insert_row_tracked(old_table, new_rows[r_idx], author)
+
+
+def _diff_cell(old_cell: _Cell, new_cell: _Cell, author: str) -> None:
+    old_ps = list(old_cell.paragraphs)
+    new_ps = list(new_cell.paragraphs)
+    for p_idx in range(max(len(old_ps), len(new_ps))):
+        if p_idx < len(old_ps) and p_idx < len(new_ps):
+            rp = RevisionParagraph.from_paragraph(old_ps[p_idx])
+            ot, nt = old_ps[p_idx].text, new_ps[p_idx].text
+            if ot != nt:
+                _apply_char_diff_to_paragraph(rp, ot, nt, author)
+        elif p_idx < len(old_ps):
+            _mark_paragraph_deleted(old_ps[p_idx], author)
+        else:
+            text = new_ps[p_idx].text or " "
+            p = old_cell.add_paragraph(text)
+            try:
+                _wrap_para_runs_in_insertion(p, author)
+            except Exception:
+                pass
+
+
+def _mark_cell_deleted(cell: _Cell, author: str) -> None:
+    for para in cell.paragraphs:
+        _mark_paragraph_deleted(para, author)
+
+
+def _mark_cell_inserted(cell: _Cell, author: str) -> None:
+    for para in cell.paragraphs:
+        if para.text:
+            try:
+                _wrap_para_runs_in_insertion(para, author)
+            except Exception:
+                pass
+
+
+def _insert_row_tracked(old_table: _Table, src_row, author: str) -> None:
+    """Add a row to *old_table* as a tracked insertion from *src_row*."""
+    from docx.oxml.ns import qn
+    tbl = old_table._tbl
+    src_tr = src_row._tr
+    new_tr = src_tr.__deepcopy__({})
+    tbl.append(new_tr)
+    for cell in list(old_table.rows[-1].cells):
+        for para in cell.paragraphs:
+            text = para.text
+            if not text:
+                continue
+            try:
+                _wrap_para_runs_in_insertion(para, author)
+            except Exception:
+                pass
+
+
+def _mark_table_deleted(table: _Table, author: str) -> None:
+    for row in table.rows:
+        for cell in row.cells:
+            _mark_cell_deleted(cell, author)
