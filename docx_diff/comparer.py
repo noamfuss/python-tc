@@ -13,11 +13,14 @@ from __future__ import annotations
 
 import difflib
 import datetime as dt
+import time
 from pathlib import Path
 from typing import List, Tuple, Optional
 
 from docx import Document as DocumentOpen
 from docx.document import Document as _DocumentClass
+from docx.oxml.ns import qn
+from docx.oxml import OxmlElement
 from docx.table import Table as _Table, _Cell
 from docx.text.paragraph import Paragraph
 
@@ -321,17 +324,29 @@ def _wrap_para_runs_in_insertion(para: Paragraph, author: str) -> None:
 def _diff_table(old_table: _Table, new_table: _Table, author: str) -> None:
     old_rows = list(old_table.rows)
     new_rows = list(new_table.rows)
+    # Track TC (cell) XML elements that have already been diffed across ALL
+    # (row, col) positions.  Merged cells (colspan/rowspan) cause the same
+    # <w:tc> element to appear at many positions, so diff each unique cell
+    # exactly once.
+    _seen_cells: set = set()
+    # Guard against different <w:tc> elements that share the same <w:p>
+    # child (corrupt/malformed OOXML documents).
+    _seen_paras: set = set()
     for r_idx in range(max(len(old_rows), len(new_rows))):
         if r_idx < len(old_rows) and r_idx < len(new_rows):
             old_cells = list(old_rows[r_idx].cells)
             new_cells = list(new_rows[r_idx].cells)
             for c_idx in range(max(len(old_cells), len(new_cells))):
                 if c_idx < len(old_cells) and c_idx < len(new_cells):
-                    _diff_cell(old_cells[c_idx], new_cells[c_idx], author)
+                    tc = old_cells[c_idx]._tc
+                    if tc in _seen_cells:
+                        continue
+                    _seen_cells.add(tc)
+                    _diff_cell(old_cells[c_idx], new_cells[c_idx], author, _seen_paras)
                 elif c_idx < len(old_cells):
                     _mark_cell_deleted(old_cells[c_idx], author)
                 else:
-                    _mark_cell_inserted(new_cells[c_idx], author)
+                    _insert_cell_tracked(old_rows[r_idx], new_cells[c_idx], author)
         elif r_idx < len(old_rows):
             for cell in old_rows[r_idx].cells:
                 _mark_cell_deleted(cell, author)
@@ -339,15 +354,26 @@ def _diff_table(old_table: _Table, new_table: _Table, author: str) -> None:
             _insert_row_tracked(old_table, new_rows[r_idx], author)
 
 
-def _diff_cell(old_cell: _Cell, new_cell: _Cell, author: str) -> None:
+def _diff_cell(old_cell: _Cell, new_cell: _Cell, author: str, _seen_paras: set | None = None) -> None:
     old_ps = list(old_cell.paragraphs)
     new_ps = list(new_cell.paragraphs)
     for p_idx in range(max(len(old_ps), len(new_ps))):
         if p_idx < len(old_ps) and p_idx < len(new_ps):
-            rp = RevisionParagraph.from_paragraph(old_ps[p_idx])
+            p_elem = old_ps[p_idx]._p
             ot, nt = old_ps[p_idx].text, new_ps[p_idx].text
+            if _seen_paras is not None and p_elem in _seen_paras:
+                continue
             if ot != nt:
-                _apply_char_diff_to_paragraph(rp, ot, nt, author)
+                if _seen_paras is not None:
+                    _seen_paras.add(p_elem)
+                # Use python-docx's own add_paragraph API which always targets
+                # the correct <w:tc> for this cell (avoids lxml proxy confusion
+                # from vMerge cells).
+                new_p = old_cell.add_paragraph(nt)
+                _wrap_para_runs_in_insertion(new_p, author)
+                # Also mark the old paragraph as deleted so it vanishes when
+                # changes are accepted.
+                _mark_paragraph_deleted(old_ps[p_idx], author)
         elif p_idx < len(old_ps):
             _mark_paragraph_deleted(old_ps[p_idx], author)
         else:
@@ -365,7 +391,44 @@ def _mark_cell_deleted(cell: _Cell, author: str) -> None:
 
 
 def _mark_cell_inserted(cell: _Cell, author: str) -> None:
+    """Mark a cell's paragraphs as tracked insertions (on the cell itself, no structure change)."""
     for para in cell.paragraphs:
+        if para.text:
+            try:
+                _wrap_para_runs_in_insertion(para, author)
+            except Exception:
+                pass
+
+
+def _insert_cell_tracked(old_row, new_cell: _Cell, author: str) -> None:
+    """Add a new cell to *old_row* as a tracked insertion, cloning from *new_cell*.
+
+    Called when the new table has more columns than the old one in a matching row.
+    """
+    from docx.oxml.parser import OxmlElement
+    # Build a new <w:tc> with the content from new_cell
+    src_tc = new_cell._tc
+    new_tc = OxmlElement("w:tc")
+    # Reuse width/properties from source if present
+    for child in list(src_tc):
+        tag = child.tag
+        if "}tcPr" in tag or "}tcBorders" in tag or "}tcWidth" in tag or "}shd" in tag:
+            new_tc.append(child.__deepcopy__({}))
+    # Deep-copy all <w:p> children from source
+    for child in src_tc:
+        if "}p" in child.tag and "}tc" not in child.tag:
+            new_tc.append(child.__deepcopy__({}))
+    if not list(new_tc):
+        # Fallback: create an empty paragraph
+        from docx.oxml.parser import OxmlElement as OE
+        new_tc.append(OE("w:p"))
+    old_row._tr.append(new_tc)
+
+    # Wrap runs in tracked insertion for all paragraphs in the new cell
+    # Access via the last cell of the row (the one we just appended)
+    from docx.table import _Cell
+    new_cell_obj = _Cell(new_tc, old_row)
+    for para in new_cell_obj.paragraphs:
         if para.text:
             try:
                 _wrap_para_runs_in_insertion(para, author)
