@@ -74,6 +74,24 @@ def _make_change_record(
     }
 
 
+def _nearest_non_empty(items, index: int, direction: int) -> str:
+    """Scan *items* outward from *index* (direction -1 = back, +1 = fwd)
+    and return the first stripped-non-empty paragraph text, or "" if none
+    (end reached). Each item is a str or any object with a ``.text`` attr
+    (e.g. a python-docx Paragraph). Used so LLM-context neighbors skip blank
+    paragraphs produced by e.g. '\\n\\n'.
+    """
+    n = len(items)
+    step = index + direction
+    while 0 <= step < n:
+        it = items[step]
+        t = it if isinstance(it, str) else getattr(it, "text", "") or ""
+        if t and t.strip():
+            return t
+        step += direction
+    return ""
+
+
 # ---------------------------------------------------------------------------
 #  Entry-point API
 # ---------------------------------------------------------------------------
@@ -186,8 +204,8 @@ def _align_and_diff_paragraphs(
     while i < orig_old_len and j < len(new_paras):
         ot = old_paras[i].text
         nt = new_paras[j].text
-        prev_text = old_paras[i - 1].text if i > 0 else ""
-        next_text = old_paras[i + 1].text if i + 1 < orig_old_len else ""
+        prev_text = _nearest_non_empty(old_paras, i, -1)
+        next_text = _nearest_non_empty(old_paras, i, +1)
         if ot == nt:
             i += 1
             j += 1
@@ -217,8 +235,8 @@ def _align_and_diff_paragraphs(
 
     while i < orig_old_len:
         if old_paras[i].text:
-            prev_text = old_paras[i - 1].text if i > 0 else ""
-            next_text = old_paras[i + 1].text if i + 1 < orig_old_len else ""
+            prev_text = _nearest_non_empty(old_paras, i, -1)
+            next_text = _nearest_non_empty(old_paras, i, +1)
             _mark_paragraph_deleted(old_paras[i], author, changes, i, prev_text, next_text)
         i += 1
     # Track the last original paragraph for placing extras at end
@@ -250,20 +268,68 @@ def _word_level_change_records(
     word level so e.g. "may" -> "shall" is ONE record, not one per character
     opcode. Whitespace is preserved via a capturing split so the joined token
     spans reproduce the original text exactly.
+
+    Adjacent edits (whose only separating text is whitespace in BOTH old and
+    new) are merged into a single larger record. This keeps one logical phrase
+    edit from being split into several tiny records while still leaving
+    genuinely separate edits (separated by an unchanged word) as distinct.
     """
     import re
+
+    def _prefix_lengths(toks):
+        out = []
+        acc = 0
+        for t in toks:
+            out.append(acc)
+            acc += len(t)
+        return out
+
+    def _span(prefix, toks, i1, i2):
+        # Character span [start, end) for token slice [i1, i2).
+        if i2 <= i1:
+            anchor = prefix[i1] if i1 < len(toks) else (prefix[-1] + len(toks[-1]) if toks else 0)
+            return anchor, anchor
+        start = prefix[i1]
+        end = prefix[i2 - 1] + len(toks[i2 - 1])
+        return start, end
+
     old_toks = re.split(r"(\s+)", old_text)
     new_toks = re.split(r"(\s+)", new_text)
+    old_pre = _prefix_lengths(old_toks)
+    new_pre = _prefix_lengths(new_toks)
+
     sm = difflib.SequenceMatcher(None, old_toks, new_toks, autojunk=False)
-    recs: list = []
+    edits: list = []  # each: [old_start, old_end, new_start, new_end, tag]
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
             continue
-        o = "".join(old_toks[i1:i2])
-        n = "".join(new_toks[j1:j2])
-        t = "delete" if tag == "delete" else "insert" if tag == "insert" else "replace"
+        o_s, o_e = _span(old_pre, old_toks, i1, i2)
+        n_s, n_e = _span(new_pre, new_toks, j1, j2)
+        edits.append([o_s, o_e, n_s, n_e, tag])
+
+    # Merge edits whose separating gap is whitespace-only on both sides.
+    merged: list = []
+    for e in edits:
+        if merged:
+            m = merged[-1]
+            old_gap = old_text[m[1]:e[0]]
+            new_gap = new_text[m[3]:e[2]]
+            if old_gap.strip() == "" and new_gap.strip() == "":
+                # Extend the running group to include this edit (and the gap).
+                m[1] = e[1]
+                m[3] = e[3]
+                continue
+        merged.append(list(e))
+
+    recs: list = []
+    for o_s, o_e, n_s, n_e, _tag in merged:
+        ot = old_text[o_s:o_e]
+        nt = new_text[n_s:n_e]
+        if ot == "" and nt == "":
+            continue
+        t = "insert" if ot == "" else "delete" if nt == "" else "replace"
         recs.append(_make_change_record(
-            t, paragraph_index, o, n, old_text, new_text, prev_text, next_text, author))
+            t, paragraph_index, ot, nt, old_text, new_text, prev_text, next_text, author))
     return recs
 
 
@@ -500,8 +566,8 @@ def _diff_cell(old_cell: _Cell, new_cell: _Cell, author: str, _seen_paras: set |
     old_ps = list(old_cell.paragraphs)
     new_ps = list(new_cell.paragraphs)
     for p_idx in range(max(len(old_ps), len(new_ps))):
-        prev_text = old_ps[p_idx - 1].text if p_idx > 0 else ""
-        next_text = old_ps[p_idx + 1].text if p_idx + 1 < len(old_ps) else ""
+        prev_text = _nearest_non_empty(old_ps, p_idx, -1)
+        next_text = _nearest_non_empty(old_ps, p_idx, +1)
         if p_idx < len(old_ps) and p_idx < len(new_ps):
             p_elem = old_ps[p_idx]._p
             ot, nt = old_ps[p_idx].text, new_ps[p_idx].text
@@ -540,8 +606,8 @@ def _diff_cell(old_cell: _Cell, new_cell: _Cell, author: str, _seen_paras: set |
 def _mark_cell_deleted(cell: _Cell, author: str, changes: list | None = None, paragraph_index: int = 0) -> None:
     paras = list(cell.paragraphs)
     for p_idx, para in enumerate(paras):
-        prev_text = paras[p_idx - 1].text if p_idx > 0 else ""
-        next_text = paras[p_idx + 1].text if p_idx + 1 < len(paras) else ""
+        prev_text = _nearest_non_empty(paras, p_idx, -1)
+        next_text = _nearest_non_empty(paras, p_idx, +1)
         _mark_paragraph_deleted(para, author, changes, paragraph_index, prev_text, next_text)
 
 
