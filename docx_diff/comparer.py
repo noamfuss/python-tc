@@ -14,6 +14,7 @@ from __future__ import annotations
 import difflib
 import datetime as dt
 import time
+import uuid
 from pathlib import Path
 from typing import List, Tuple, Optional
 
@@ -35,6 +36,43 @@ from docx.oxml.parser import OxmlElement
 
 DEFAULT_AUTHOR="Compare Tool"
 SIMILARITY_THRESHOLD = 0.4  # min ratio to treat as a matching pair
+
+# ---------------------------------------------------------------------------
+#  Change-record collection (JSON output)
+# ---------------------------------------------------------------------------
+
+def _make_change_record(
+    type_: str,
+    paragraph_index,
+    old_text: str,
+    new_text: str,
+    current_before: str,
+    current_after: str,
+    previous: str,
+    next_: str,
+    author: str,
+) -> dict:
+    """Build a single change-record dict in the JSON output schema.
+
+    ``next_`` is used (not ``next``) because ``next`` is a built-in.
+    ``location.section`` / ``location.heading`` are intentionally omitted for
+    now (document-structure inference is not yet implemented).
+    """
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "id": str(uuid.uuid4()),
+        "type": type_,
+        "location": {"paragraph_index": paragraph_index},
+        "diff": {"old_text": old_text, "new_text": new_text},
+        "context": {
+            "previous": previous,
+            "current_before": current_before,
+            "current_after": current_after,
+            "next": next_,
+        },
+        "metadata": {"created_by": author, "created_at": now},
+    }
+
 
 # ---------------------------------------------------------------------------
 #  Entry-point API
@@ -67,6 +105,22 @@ def compare_documents(
     compare_documents_to(old_path, new_path, output_path, author=author)
     return str(output_path)
 
+
+def collect_document_changes(
+    old_path: str | Path,
+    new_path: str | Path,
+    author: str = DEFAULT_AUTHOR,
+) -> list:
+    """Compare two documents and return a list of change-record dicts
+    (JSON-serializable) describing every tracked change. This does NOT
+    mutate or save anything -- use it to inspect/export diffs as JSON.
+    """
+    old_doc = DocumentOpen(str(old_path))
+    new_doc = DocumentOpen(str(new_path))
+    changes: list = []
+    _diff_document(old_doc, new_doc, author=author, changes=changes)
+    return changes
+
 # ---------------------------------------------------------------------------
 #  Document-level diff
 # ---------------------------------------------------------------------------
@@ -76,18 +130,23 @@ def _diff_document(
     old_doc: _DocumentClass,
     new_doc: _DocumentClass,
     author: str = DEFAULT_AUTHOR,
+    changes: list | None = None,
 ) -> None:
-    """Apply tracked changes to old_doc to reflect new_doc."""
+    """Apply tracked changes to old_doc to reflect new_doc.
+
+    If *changes* is a list, change-records are collected into it (used by
+    collect_document_changes). When None, no records are collected.
+    """
     # body paragraphs
-    _align_and_diff_paragraphs(list(old_doc.paragraphs), list(new_doc.paragraphs), old_doc, author)
+    _align_and_diff_paragraphs(list(old_doc.paragraphs), list(new_doc.paragraphs), old_doc, author, changes)
     # tables
     old_tables = list(old_doc.tables)
     new_tables = list(new_doc.tables)
     for t_idx in range(max(len(old_tables), len(new_tables))):
         if t_idx < len(old_tables) and t_idx < len(new_tables):
-            _diff_table(old_tables[t_idx], new_tables[t_idx], author)
+            _diff_table(old_tables[t_idx], new_tables[t_idx], author, changes)
         elif t_idx < len(old_tables):
-            _mark_table_deleted(old_tables[t_idx], author)
+            _mark_table_deleted(old_tables[t_idx], author, changes)
 
 # ---------------------------------------------------------------------------
 #  Smart paragraph alignment (fuzzy + look-ahead)
@@ -112,8 +171,14 @@ def _align_and_diff_paragraphs(
     new_paras: List[Paragraph],
     old_doc: _DocumentClass,
     author: str,
+    changes: list | None = None,
 ) -> None:
-    """Align paragraphs with look-ahead for insertions/deletions."""
+    """Align paragraphs with look-ahead for insertions/deletions.
+
+    If *changes* is a list, one change-record is collected per edit site.
+    ``paragraph_index`` is the original-document index of the paragraph being
+    changed (loop index into old_paras before alignment shifts it).
+    """
     orig_old_len = len(old_paras)
     i = 0
     j = 0
@@ -121,6 +186,8 @@ def _align_and_diff_paragraphs(
     while i < orig_old_len and j < len(new_paras):
         ot = old_paras[i].text
         nt = new_paras[j].text
+        prev_text = old_paras[i - 1].text if i > 0 else ""
+        next_text = old_paras[i + 1].text if i + 1 < orig_old_len else ""
         if ot == nt:
             i += 1
             j += 1
@@ -129,34 +196,36 @@ def _align_and_diff_paragraphs(
         if sim >= SIMILARITY_THRESHOLD:
             if ot != nt:
                 rp = RevisionParagraph.from_paragraph(old_paras[i])
-                _apply_char_diff_to_paragraph(rp, ot, nt, author)
+                _apply_char_diff_to_paragraph(rp, ot, nt, author, changes, i, prev_text, next_text)
             i += 1
             j += 1
         elif (j + 1 < len(new_paras)
               and _similarity(ot, new_paras[j + 1].text) >= SIMILARITY_THRESHOLD):
             _insert_paragraph_after(old_paras,
                                     old_paras[i - 1] if i > 0 else None,
-                                    new_paras[j].text, author)
+                                    new_paras[j].text, author, changes, i, prev_text, next_text)
             j += 1
         elif (i + 1 < orig_old_len
               and _similarity(old_paras[i + 1].text, nt) >= SIMILARITY_THRESHOLD):
-            _mark_paragraph_deleted(old_paras[i], author)
+            _mark_paragraph_deleted(old_paras[i], author, changes, i, prev_text, next_text)
             i += 1
         else:
-            _mark_paragraph_deleted(old_paras[i], author)
-            _insert_paragraph_after(old_paras, old_paras[i], nt, author)
+            _mark_paragraph_deleted(old_paras[i], author, changes, i, prev_text, next_text)
+            _insert_paragraph_after(old_paras, old_paras[i], nt, author, changes, i, prev_text, next_text)
             i += 1
             j += 1
 
     while i < orig_old_len:
         if old_paras[i].text:
-            _mark_paragraph_deleted(old_paras[i], author)
+            prev_text = old_paras[i - 1].text if i > 0 else ""
+            next_text = old_paras[i + 1].text if i + 1 < orig_old_len else ""
+            _mark_paragraph_deleted(old_paras[i], author, changes, i, prev_text, next_text)
         i += 1
     # Track the last original paragraph for placing extras at end
     last_ref = old_paras[orig_old_len - 1] if orig_old_len > 0 else None
     while j < len(new_paras):
         inserted = _insert_paragraph_after(old_paras, last_ref,
-                                           new_paras[j].text, author)
+                                           new_paras[j].text, author, changes, orig_old_len, "", "")
         if inserted is not None:
             last_ref = inserted
         j += 1
@@ -166,21 +235,71 @@ def _align_and_diff_paragraphs(
 # ---------------------------------------------------------------------------
 
 
+def _word_level_change_records(
+    old_text: str,
+    new_text: str,
+    paragraph_index,
+    prev_text: str,
+    next_text: str,
+    author: str,
+) -> list:
+    """Return change-records at word/token granularity.
+
+    The .docx tracked-changes are still applied character-by-character (for
+    correct w:ins/w:del runs), but the JSON change-records are emitted at the
+    word level so e.g. "may" -> "shall" is ONE record, not one per character
+    opcode. Whitespace is preserved via a capturing split so the joined token
+    spans reproduce the original text exactly.
+    """
+    import re
+    old_toks = re.split(r"(\s+)", old_text)
+    new_toks = re.split(r"(\s+)", new_text)
+    sm = difflib.SequenceMatcher(None, old_toks, new_toks, autojunk=False)
+    recs: list = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        o = "".join(old_toks[i1:i2])
+        n = "".join(new_toks[j1:j2])
+        t = "delete" if tag == "delete" else "insert" if tag == "insert" else "replace"
+        recs.append(_make_change_record(
+            t, paragraph_index, o, n, old_text, new_text, prev_text, next_text, author))
+    return recs
+
+
 def _apply_char_diff_to_paragraph(
     rp: RevisionParagraph,
     old_text: str,
     new_text: str,
     author: str,
+    changes: list | None = None,
+    paragraph_index: int | None = None,
+    prev_text: str = "",
+    next_text: str = "",
 ) -> None:
-    """Apply character-level diff as tracked changes."""
+    """Apply character-level diff as tracked changes.
+
+    When *changes* is a list, change-records are collected at WORD level (one
+    record per actual change, e.g. a "may"->"shall" swap), independent of the
+    character-level ops used to build the w:ins/w:del runs.
+    """
     if not old_text and not new_text:
         return
     if not old_text:
         _safe_call(rp.add_tracked_insertion, text=new_text, author=author)
+        if changes is not None:
+            changes.append(_make_change_record(
+                "insert", paragraph_index, "", new_text,
+                "", new_text, prev_text, next_text, author))
         return
     if not new_text:
         _safe_call(rp.add_tracked_deletion, start=0, end=len(old_text), author=author)
+        if changes is not None:
+            changes.append(_make_change_record(
+                "delete", paragraph_index, old_text, "",
+                old_text, "", prev_text, next_text, author))
         return
+    # Character-level ops for the .docx tracked changes.
     matcher = difflib.SequenceMatcher(None, old_text, new_text)
     opcodes = matcher.get_opcodes()
     merged = _merge_insertions(opcodes, old_text, new_text)
@@ -196,6 +315,10 @@ def _apply_char_diff_to_paragraph(
                 _safe_call(rp.add_tracked_insertion, text=ins_txt, author=author)
             else:
                 _safe_call(rp.replace_tracked_at, start=i1, end=i1 + 1, replace_text=ins_txt + old_text[i1], author=author)
+    # Word-level records for the JSON output.
+    if changes is not None:
+        changes.extend(_word_level_change_records(
+            old_text, new_text, paragraph_index, prev_text, next_text, author))
 
 
 def _safe_call(fn, **kwargs):
@@ -248,13 +371,24 @@ def _merge_insertions(
 # ---------------------------------------------------------------------------
 
 
-def _mark_paragraph_deleted(para: Paragraph, author: str) -> None:
+def _mark_paragraph_deleted(
+    para: Paragraph,
+    author: str,
+    changes: list | None = None,
+    paragraph_index: int | None = None,
+    prev_text: str = "",
+    next_text: str = "",
+) -> None:
     text = para.text
     if not text:
         return
     try:
         rp = RevisionParagraph.from_paragraph(para)
         rp.add_tracked_deletion(start=0, end=len(text), author=author)
+        if changes is not None:
+            changes.append(_make_change_record(
+                "delete", paragraph_index, text, "",
+                text, "", prev_text, next_text, author))
     except (ValueError, Exception):
         pass
 
@@ -264,6 +398,10 @@ def _insert_paragraph_after(
     after_para: Paragraph | None,
     text: str,
     author: str,
+    changes: list | None = None,
+    paragraph_index: int | None = None,
+    prev_text: str = "",
+    next_text: str = "",
 ) -> Paragraph | None:
     if not text:
         return None
@@ -280,6 +418,10 @@ def _insert_paragraph_after(
             body.append(new_p)
     _wrap_para_runs_in_insertion(new_para, author)
     old_paras.append(new_para)
+    if changes is not None:
+        changes.append(_make_change_record(
+            "insert", paragraph_index, "", text,
+            "", text, prev_text, next_text, author))
     return new_para
 
 
@@ -321,7 +463,7 @@ def _wrap_para_runs_in_insertion(para: Paragraph, author: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _diff_table(old_table: _Table, new_table: _Table, author: str) -> None:
+def _diff_table(old_table: _Table, new_table: _Table, author: str, changes: list | None = None) -> None:
     old_rows = list(old_table.rows)
     new_rows = list(new_table.rows)
     # Track TC (cell) XML elements that have already been diffed across ALL
@@ -342,22 +484,24 @@ def _diff_table(old_table: _Table, new_table: _Table, author: str) -> None:
                     if tc in _seen_cells:
                         continue
                     _seen_cells.add(tc)
-                    _diff_cell(old_cells[c_idx], new_cells[c_idx], author, _seen_paras)
+                    _diff_cell(old_cells[c_idx], new_cells[c_idx], author, _seen_paras, changes, r_idx * 100 + c_idx)
                 elif c_idx < len(old_cells):
-                    _mark_cell_deleted(old_cells[c_idx], author)
+                    _mark_cell_deleted(old_cells[c_idx], author, changes, r_idx * 100 + c_idx)
                 else:
-                    _insert_cell_tracked(old_rows[r_idx], new_cells[c_idx], author)
+                    _insert_cell_tracked(old_rows[r_idx], new_cells[c_idx], author, changes, r_idx * 100 + c_idx)
         elif r_idx < len(old_rows):
             for cell in old_rows[r_idx].cells:
-                _mark_cell_deleted(cell, author)
+                _mark_cell_deleted(cell, author, changes, r_idx * 100)
         else:
-            _insert_row_tracked(old_table, new_rows[r_idx], author)
+            _insert_row_tracked(old_table, new_rows[r_idx], author, changes, r_idx * 100)
 
 
-def _diff_cell(old_cell: _Cell, new_cell: _Cell, author: str, _seen_paras: set | None = None) -> None:
+def _diff_cell(old_cell: _Cell, new_cell: _Cell, author: str, _seen_paras: set | None = None, changes: list | None = None, paragraph_index: int = 0) -> None:
     old_ps = list(old_cell.paragraphs)
     new_ps = list(new_cell.paragraphs)
     for p_idx in range(max(len(old_ps), len(new_ps))):
+        prev_text = old_ps[p_idx - 1].text if p_idx > 0 else ""
+        next_text = old_ps[p_idx + 1].text if p_idx + 1 < len(old_ps) else ""
         if p_idx < len(old_ps) and p_idx < len(new_ps):
             p_elem = old_ps[p_idx]._p
             ot, nt = old_ps[p_idx].text, new_ps[p_idx].text
@@ -371,23 +515,34 @@ def _diff_cell(old_cell: _Cell, new_cell: _Cell, author: str, _seen_paras: set |
                 # from vMerge cells).
                 new_p = old_cell.add_paragraph(nt)
                 _wrap_para_runs_in_insertion(new_p, author)
+                if changes is not None:
+                    changes.append(_make_change_record(
+                        "insert", paragraph_index, "", nt,
+                        ot, nt, prev_text, next_text, author))
                 # Also mark the old paragraph as deleted so it vanishes when
                 # changes are accepted.
-                _mark_paragraph_deleted(old_ps[p_idx], author)
+                _mark_paragraph_deleted(old_ps[p_idx], author, changes, paragraph_index, prev_text, next_text)
         elif p_idx < len(old_ps):
-            _mark_paragraph_deleted(old_ps[p_idx], author)
+            _mark_paragraph_deleted(old_ps[p_idx], author, changes, paragraph_index, prev_text, next_text)
         else:
             text = new_ps[p_idx].text or " "
             p = old_cell.add_paragraph(text)
             try:
                 _wrap_para_runs_in_insertion(p, author)
+                if changes is not None:
+                    changes.append(_make_change_record(
+                        "insert", paragraph_index, "", text,
+                        "", text, prev_text, next_text, author))
             except Exception:
                 pass
 
 
-def _mark_cell_deleted(cell: _Cell, author: str) -> None:
-    for para in cell.paragraphs:
-        _mark_paragraph_deleted(para, author)
+def _mark_cell_deleted(cell: _Cell, author: str, changes: list | None = None, paragraph_index: int = 0) -> None:
+    paras = list(cell.paragraphs)
+    for p_idx, para in enumerate(paras):
+        prev_text = paras[p_idx - 1].text if p_idx > 0 else ""
+        next_text = paras[p_idx + 1].text if p_idx + 1 < len(paras) else ""
+        _mark_paragraph_deleted(para, author, changes, paragraph_index, prev_text, next_text)
 
 
 def _mark_cell_inserted(cell: _Cell, author: str) -> None:
@@ -400,7 +555,7 @@ def _mark_cell_inserted(cell: _Cell, author: str) -> None:
                 pass
 
 
-def _insert_cell_tracked(old_row, new_cell: _Cell, author: str) -> None:
+def _insert_cell_tracked(old_row, new_cell: _Cell, author: str, changes: list | None = None, paragraph_index: int = 0) -> None:
     """Add a new cell to *old_row* as a tracked insertion, cloning from *new_cell*.
 
     Called when the new table has more columns than the old one in a matching row.
@@ -432,11 +587,15 @@ def _insert_cell_tracked(old_row, new_cell: _Cell, author: str) -> None:
         if para.text:
             try:
                 _wrap_para_runs_in_insertion(para, author)
+                if changes is not None:
+                    changes.append(_make_change_record(
+                        "insert", paragraph_index, "", para.text,
+                        "", para.text, "", "", author))
             except Exception:
                 pass
 
 
-def _insert_row_tracked(old_table: _Table, src_row, author: str) -> None:
+def _insert_row_tracked(old_table: _Table, src_row, author: str, changes: list | None = None, paragraph_index: int = 0) -> None:
     """Add a row to *old_table* as a tracked insertion from *src_row*."""
     from docx.oxml.ns import qn
     tbl = old_table._tbl
@@ -450,11 +609,15 @@ def _insert_row_tracked(old_table: _Table, src_row, author: str) -> None:
                 continue
             try:
                 _wrap_para_runs_in_insertion(para, author)
+                if changes is not None:
+                    changes.append(_make_change_record(
+                        "insert", paragraph_index, "", text,
+                        "", text, "", "", author))
             except Exception:
                 pass
 
 
-def _mark_table_deleted(table: _Table, author: str) -> None:
-    for row in table.rows:
+def _mark_table_deleted(table: _Table, author: str, changes: list | None = None) -> None:
+    for row_idx, row in enumerate(table.rows):
         for cell in row.cells:
-            _mark_cell_deleted(cell, author)
+            _mark_cell_deleted(cell, author, changes, row_idx * 100)
