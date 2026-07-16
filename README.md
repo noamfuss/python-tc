@@ -19,13 +19,19 @@ tracked-change markup.
   - Vertical merges (`vMerge` / rowspan)
 - Each unique cell is diffed exactly once even when a merged cell appears
   at many grid positions, so no duplicated tracked changes.
+- **JSON change export** (`collect_document_changes`): get every change as a
+  list of structured records (one record per logical edit) for downstream
+  processing / LLM ingestion, without writing any file.
 
 ## Install
 
 Requires Python 3.10+.
 
 ```bash
-# from the project directory
+# clone the repository
+git clone https://github.com/noamfuss/python-tc.git docx-diff
+cd docx-diff
+
 python -m venv .venv
 source .venv/bin/activate
 pip install -e .
@@ -34,6 +40,10 @@ pip install -e .
 or with [uv](https://github.com/astral-sh/uv):
 
 ```bash
+# clone the repository
+git clone https://github.com/noamfuss/python-tc.git docx-diff
+cd docx-diff
+
 uv venv
 source .venv/bin/activate
 uv pip install -e .
@@ -60,6 +70,68 @@ out_path = compare_documents("old.docx", "new.docx", author="Jane Doe")
 # Option 2: explicit output path
 compare_documents_to("old.docx", "new.docx", "result.docx", author="Jane Doe")
 ```
+
+### JSON change export
+
+`collect_document_changes(old, new, author="Compare Tool")` compares the two
+documents and returns a **list of change-record dicts** describing every
+tracked change. It does **not** mutate or save anything — use it to inspect
+or export the diff as JSON for downstream processing (e.g. feeding an LLM).
+
+```python
+import json
+from docx_diff import collect_document_changes
+
+changes = collect_document_changes("old.docx", "new.docx", author="Jane Doe")
+print(json.dumps(changes, indent=2, ensure_ascii=False))
+```
+
+#### What to expect
+
+- **One record per logical edit.** Adjacent word changes separated only by
+  whitespace are merged into a single record (e.g. `"The cat sat"` →
+  `"A dog stood"` is one `replace`). Edits separated by an *unchanged* word
+  stay as distinct records. A `"this"` → `"that"` swap appearing three times
+  in one paragraph yields three records.
+- **Record schema:**
+
+  ```json
+  {
+    "id": "9ca2c994-bc28-4fb0-8fd5-0a2eb2f0df0c",
+    "type": "replace",
+    "location": { "paragraph_index": 2 },
+    "diff": {
+      "old_text": "This",
+      "new_text": "That"
+    },
+    "context": {
+      "previous": "Real previous paragraph.",
+      "current_before": "This is the current paragraph.",
+      "current_after": "That is the current paragraph.",
+      "next": "Real next paragraph."
+    },
+    "metadata": {
+      "created_by": "Jane Doe",
+      "created_at": "2026-07-14T10:09:38Z"
+    }
+  }
+  ```
+
+  Field notes:
+  - `id` — a fresh `uuid4` per record.
+  - `type` — `"replace"`, `"insert"`, or `"delete"`.
+  - `location.paragraph_index` — the index of the changed paragraph in the
+    *old* document (table-cell edits use `row * 100 + col` as a best-effort
+    index). `location.section` / `location.heading` are omitted for now.
+  - `diff.old_text` / `diff.new_text` — the before/after text of the edit
+    (empty string for pure insert / delete).
+  - `context.previous` / `context.next` — the text of the nearest
+    **non-empty** neighboring paragraphs (blank paragraphs from e.g. `"\n\n"`
+    are skipped; `""` if no neighbor exists). `context.current_before` /
+    `context.current_after` are the full old/new text of the changed
+    paragraph itself.
+  - `metadata.created_by` / `metadata.created_at` — the supplied author and
+    a UTC timestamp in `"%Y-%m-%dT%H:%M:%SZ"` form.
 
 ## How it works
 
@@ -93,7 +165,7 @@ compare_documents_to("old.docx", "new.docx", "result.docx", author="Jane Doe")
 
 ```
 docx_diff/
-    __init__.py     # public API: compare_documents, compare_documents_to
+    __init__.py     # public API: compare_documents, compare_documents_to, collect_document_changes
     __main__.py     # CLI entry point (docx-diff)
     comparer.py     # the comparison engine
 pyproject.toml
