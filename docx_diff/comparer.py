@@ -563,6 +563,22 @@ def _diff_table(old_table: _Table, new_table: _Table, author: str, changes: list
 
 
 def _diff_cell(old_cell: _Cell, new_cell: _Cell, author: str, _seen_paras: set | None = None, changes: list | None = None, paragraph_index: int = 0) -> None:
+    """Diff a single table cell in place.
+
+    Uses the SAME in-place character diff as body paragraphs
+    (RevisionParagraph + _apply_char_diff_to_paragraph): only the actually
+    changed characters are wrapped in w:ins / w:del.
+
+    The previous implementation instead appended the new text as a fresh
+    paragraph (insertion) and marked the old paragraph deleted -- so a
+    one-word edit rendered as the ENTIRE cell being deleted and re-added,
+    which produced spurious "changes" (and, across merged cells, false
+    positives across the whole merged region).
+
+    paragraph_index is preserved for the JSON change-records (carried in by
+    the caller as r_idx*100 + c_idx); it is only an opaque key and is not
+    used for the in-place tracked-change application.
+    """
     old_ps = list(old_cell.paragraphs)
     new_ps = list(new_cell.paragraphs)
     for p_idx in range(max(len(old_ps), len(new_ps))):
@@ -572,25 +588,25 @@ def _diff_cell(old_cell: _Cell, new_cell: _Cell, author: str, _seen_paras: set |
             p_elem = old_ps[p_idx]._p
             ot, nt = old_ps[p_idx].text, new_ps[p_idx].text
             if _seen_paras is not None and p_elem in _seen_paras:
+                # This <w:p> is shared by a merged cell already diffed; skip.
                 continue
-            if ot != nt:
+            if ot == nt:
+                # Identical -- nothing to do. (Still mark seen so merged
+                # twins don't re-process it.)
                 if _seen_paras is not None:
                     _seen_paras.add(p_elem)
-                # Use python-docx's own add_paragraph API which always targets
-                # the correct <w:tc> for this cell (avoids lxml proxy confusion
-                # from vMerge cells).
-                new_p = old_cell.add_paragraph(nt)
-                _wrap_para_runs_in_insertion(new_p, author)
-                if changes is not None:
-                    changes.append(_make_change_record(
-                        "insert", paragraph_index, "", nt,
-                        ot, nt, prev_text, next_text, author))
-                # Also mark the old paragraph as deleted so it vanishes when
-                # changes are accepted.
-                _mark_paragraph_deleted(old_ps[p_idx], author, changes, paragraph_index, prev_text, next_text)
+                continue
+            if _seen_paras is not None:
+                _seen_paras.add(p_elem)
+            # In-place character-level diff (same as body paragraphs).
+            rp = RevisionParagraph.from_paragraph(old_ps[p_idx])
+            _apply_char_diff_to_paragraph(
+                rp, ot, nt, author, changes, paragraph_index, prev_text, next_text)
         elif p_idx < len(old_ps):
+            # Paragraph exists only in old -> delete it.
             _mark_paragraph_deleted(old_ps[p_idx], author, changes, paragraph_index, prev_text, next_text)
         else:
+            # Paragraph exists only in new -> insert it.
             text = new_ps[p_idx].text or " "
             p = old_cell.add_paragraph(text)
             try:
