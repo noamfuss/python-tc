@@ -253,26 +253,21 @@ def _align_and_diff_paragraphs(
 # ---------------------------------------------------------------------------
 
 
-def _word_level_change_records(
-    old_text: str,
-    new_text: str,
-    paragraph_index,
-    prev_text: str,
-    next_text: str,
-    author: str,
-) -> list:
-    """Return change-records at word/token granularity.
+def _token_edits_merged(old_text: str, new_text: str) -> list:
+    """Compute token-level edits between *old_text* and *new_text*.
 
-    The .docx tracked-changes are still applied character-by-character (for
-    correct w:ins/w:del runs), but the JSON change-records are emitted at the
-    word level so e.g. "may" -> "shall" is ONE record, not one per character
-    opcode. Whitespace is preserved via a capturing split so the joined token
-    spans reproduce the original text exactly.
+    Returns a list of ``(old_start, old_end, new_sub, tag)`` tuples where the
+    character span ``[old_start, old_end)`` of *old_text* is replaced by
+    *new_sub* (``tag`` is ``"replace"``, ``"delete"`` or ``"insert"``).
 
-    Adjacent edits (whose only separating text is whitespace in BOTH old and
-    new) are merged into a single larger record. This keeps one logical phrase
-    edit from being split into several tiny records while still leaving
-    genuinely separate edits (separated by an unchanged word) as distinct.
+    Tokenization splits on a capturing whitespace regex so joined token spans
+    reproduce the original text exactly. Adjacent edits whose separating gap
+    is whitespace-only on BOTH the old and new sides are merged into one span,
+    so one logical phrase edit is not fragmented into many tiny runs while
+    genuinely separate edits (split by an unchanged word) stay distinct.
+
+    This single edit list drives BOTH the .docx tracked-changes markup and the
+    JSON change-records, guaranteeing they never disagree.
     """
     import re
 
@@ -285,7 +280,6 @@ def _word_level_change_records(
         return out
 
     def _span(prefix, toks, i1, i2):
-        # Character span [start, end) for token slice [i1, i2).
         if i2 <= i1:
             anchor = prefix[i1] if i1 < len(toks) else (prefix[-1] + len(toks[-1]) if toks else 0)
             return anchor, anchor
@@ -299,38 +293,100 @@ def _word_level_change_records(
     new_pre = _prefix_lengths(new_toks)
 
     sm = difflib.SequenceMatcher(None, old_toks, new_toks, autojunk=False)
-    edits: list = []  # each: [old_start, old_end, new_start, new_end, tag]
+    raw: list = []  # [old_s, old_e, new_s, new_e, tag]
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
             continue
         o_s, o_e = _span(old_pre, old_toks, i1, i2)
         n_s, n_e = _span(new_pre, new_toks, j1, j2)
-        edits.append([o_s, o_e, n_s, n_e, tag])
+        raw.append([o_s, o_e, n_s, n_e, tag])
 
-    # Merge edits whose separating gap is whitespace-only on both sides.
     merged: list = []
-    for e in edits:
+    for e in raw:
+        o_s, o_e, n_s, n_e, tag = e
         if merged:
             m = merged[-1]
-            old_gap = old_text[m[1]:e[0]]
-            new_gap = new_text[m[3]:e[2]]
+            old_gap = old_text[m[1]:o_s]
+            new_gap = new_text[m[3]:n_s]
             if old_gap.strip() == "" and new_gap.strip() == "":
-                # Extend the running group to include this edit (and the gap).
-                m[1] = e[1]
-                m[3] = e[3]
+                m[1] = o_e
+                m[3] = n_e
                 continue
-        merged.append(list(e))
+        merged.append([o_s, o_e, n_s, n_e, tag])
 
-    recs: list = []
-    for o_s, o_e, n_s, n_e, _tag in merged:
-        ot = old_text[o_s:o_e]
-        nt = new_text[n_s:n_e]
-        if ot == "" and nt == "":
-            continue
-        t = "insert" if ot == "" else "delete" if nt == "" else "replace"
-        recs.append(_make_change_record(
-            t, paragraph_index, ot, nt, old_text, new_text, prev_text, next_text, author))
-    return recs
+    return [(o_s, o_e, new_text[n_s:n_e], tag) for (o_s, o_e, n_s, n_e, tag) in merged]
+
+
+def _insert_tracked_at_offset(
+    rp: RevisionParagraph,
+    offset: int,
+    text: str,
+    author: str,
+) -> None:
+    """Insert *text* as a tracked insertion at character *offset*.
+
+    ``RevisionParagraph.add_tracked_insertion`` always APPENDS to the end of
+    the paragraph, which is wrong for a prepend or a mid-paragraph insertion.
+    This helper places the ``w:ins`` element at the correct run boundary
+    (splitting a run if *offset* falls inside one) so the inserted text lands
+    exactly where it belongs in the original text.
+
+    *offset* is interpreted against the ``"original"`` text view: the lengths
+    of existing ``w:r`` runs and ``w:del`` deletions count, but prior
+    ``w:ins`` insertions do not -- matching how ``replace_tracked_at`` indexes
+    when called with ``index_mode="original"``.
+    """
+    from docx_revisions._helpers import make_ins_element, next_revision_id
+
+    p = rp._p
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ins_el = make_ins_element(text, author, next_revision_id(p), now)
+
+    children = list(p)
+    cum = 0
+    insert_idx = len(children)  # default: append
+    split_at = None  # (child_index, split_offset_within_run)
+    for idx, child in enumerate(children):
+        tag = child.tag
+        if tag.endswith("}r"):
+            length = sum(len(t.text or "") for t in child.iter(qn("w:t")))
+            if cum <= offset <= cum + length:
+                if offset == cum:
+                    insert_idx = idx
+                else:
+                    split_at = (idx, offset - cum)
+                    insert_idx = idx
+                break
+            cum += length
+        elif tag.endswith("}del"):
+            cum += sum(len(t.text or "") for t in child.iter(qn("w:delText")))
+        # w:ins, hyperlink, etc.: do not advance the original-text cursor.
+
+    if split_at is not None:
+        idx, pos = split_at
+        run = children[idx]
+        full = "".join(t.text or "" for t in run.iter(qn("w:t")))
+        before, after = full[:pos], full[pos:]
+        # Build the "after" run, preserving the original run's properties.
+        new_r = OxmlElement("w:r")
+        rpr = run.find(qn("w:rPr"))
+        if rpr is not None:
+            new_r.append(rpr.__copy__())
+        new_t = OxmlElement("w:t")
+        new_t.text = after
+        if after.startswith(" ") or after.endswith(" "):
+            new_t.set(qn("xml:space"), "preserve")
+        new_r.append(new_t)
+        # Truncate the original run to the "before" part.
+        old_t = run.find(qn("w:t"))
+        if old_t is not None:
+            old_t.text = before
+            if before.startswith(" ") or before.endswith(" "):
+                old_t.set(qn("xml:space"), "preserve")
+        p.insert(idx + 1, new_r)
+        insert_idx = idx + 1  # w:ins goes between the two halves
+
+    p.insert(insert_idx, ins_el)
 
 
 def _apply_char_diff_to_paragraph(
@@ -343,11 +399,17 @@ def _apply_char_diff_to_paragraph(
     prev_text: str = "",
     next_text: str = "",
 ) -> None:
-    """Apply character-level diff as tracked changes.
+    """Apply a clean, readable diff as tracked changes.
 
-    When *changes* is a list, change-records are collected at WORD level (one
-    record per actual change, e.g. a "may"->"shall" swap), independent of the
-    character-level ops used to build the w:ins/w:del runs.
+    The .docx markup is driven by the SAME token-level edits used for the JSON
+    change-records (``_token_edits_merged``). Each logical edit becomes one
+    ``w:del`` + ``w:ins`` pair via ``RevisionParagraph.replace_tracked_at``,
+    applied right-to-left so character offsets stay valid. This avoids the old
+    char-by-char interleaving that produced unreadable output such as
+    ``text ~t~*ot*. ~e~*he*~xt~*r*text``.
+
+    When *changes* is a list, one JSON change-record is collected per logical
+    edit (e.g. a "may"->"shall" swap is ONE record, not one per character).
     """
     if not old_text and not new_text:
         return
@@ -365,26 +427,33 @@ def _apply_char_diff_to_paragraph(
                 "delete", paragraph_index, old_text, "",
                 old_text, "", prev_text, next_text, author))
         return
-    # Character-level ops for the .docx tracked changes.
-    matcher = difflib.SequenceMatcher(None, old_text, new_text)
-    opcodes = matcher.get_opcodes()
-    merged = _merge_insertions(opcodes, old_text, new_text)
-    for tag, i1, i2, ins_txt in reversed(merged):
-        if tag == "equal":
+    edits = _token_edits_merged(old_text, new_text)
+    # Apply each logical edit as a tracked replace. We use offset-based
+    # ``replace_tracked_at`` with ``index_mode="original"`` (which indexes
+    # against the stable original text, skipping prior insertions and keeping
+    # prior deletions) applied right-to-left so character offsets stay valid
+    # and only the SPECIFIC occurrence at each span is touched -- unlike a
+    # text-search replace, which would hit every identical substring.
+    for old_start, old_end, new_sub, _tag in reversed(edits):
+        if old_start >= old_end and not new_sub:
             continue
-        elif tag == "delete":
-            _safe_call(rp.add_tracked_deletion, start=i1, end=i2, author=author)
-        elif tag == "replace":
-            _safe_call(rp.replace_tracked_at, start=i1, end=i2, replace_text=ins_txt, author=author)
-        elif tag == "insert":
-            if i1 >= len(old_text):
-                _safe_call(rp.add_tracked_insertion, text=ins_txt, author=author)
-            else:
-                _safe_call(rp.replace_tracked_at, start=i1, end=i1 + 1, replace_text=ins_txt + old_text[i1], author=author)
-    # Word-level records for the JSON output.
+        if old_start >= old_end:
+            # Pure insertion: place it at the correct offset, not at the end.
+            _insert_tracked_at_offset(rp, old_start, new_sub, author)
+        else:
+            _safe_call(rp.replace_tracked_at, start=old_start, end=old_end,
+                       replace_text=new_sub, author=author, index_mode="original")
+    # JSON change-records (same logical edits).
     if changes is not None:
-        changes.extend(_word_level_change_records(
-            old_text, new_text, paragraph_index, prev_text, next_text, author))
+        for old_start, old_end, new_sub, tag in edits:
+            ot = old_text[old_start:old_end]
+            nt = new_sub
+            if ot == "" and nt == "":
+                continue
+            t = "insert" if ot == "" else "delete" if nt == "" else "replace"
+            changes.append(_make_change_record(
+                t, paragraph_index, ot, nt,
+                old_text, new_text, prev_text, next_text, author))
 
 
 def _safe_call(fn, **kwargs):
@@ -393,44 +462,6 @@ def _safe_call(fn, **kwargs):
     except (ValueError, IndexError, TypeError, AttributeError):
         pass
 
-
-def _merge_insertions(
-    opcodes: List[Tuple[str, int, int, int, int]],
-    old_text: str,
-    new_text: str,
-) -> List[Tuple[str, int, int, str]]:
-    """Merge pure-insert opcodes into adjacent equal/replace ranges."""
-    result: List[Tuple[str, int, int, str]] = []
-    i, n = 0, len(opcodes)
-    while i < n:
-        tag, i1, i2, j1, j2 = opcodes[i]
-        if tag == "equal":
-            result.append(("equal", i1, i2, ""))
-        elif tag == "delete":
-            result.append(("delete", i1, i2, ""))
-        elif tag == "replace":
-            result.append(("replace", i1, i2, new_text[j1:j2]))
-        elif tag == "insert":
-            ins_txt = new_text[j1:j2]
-            if i + 1 < n:
-                ntag, ni1, ni2, nj1, nj2 = opcodes[i + 1]
-                if ntag == "equal" and ni2 - ni1 > 0:
-                    fc = new_text[nj1:nj1 + 1]
-                    result.append(("replace", ni1, ni1 + 1, ins_txt + fc))
-                    if nj2 - (nj1 + 1) > 0:
-                        result.append(("equal", ni1 + 1, ni2, ""))
-                    i += 2; continue
-                elif ntag == "replace":
-                    _, _, _, rj1, rj2 = opcodes[i + 1]
-                    result.append(("replace", ni1, ni2, ins_txt + new_text[rj1:rj2]))
-                    i += 2; continue
-                elif ntag == "delete":
-                    _, di1, di2, _, _ = opcodes[i + 1]
-                    result.append(("replace", di1, di2, ins_txt))
-                    i += 2; continue
-            result.append(("insert", i1, i2, ins_txt))
-        i += 1
-    return result
 
 # ---------------------------------------------------------------------------
 #  Paragraph-level operations
