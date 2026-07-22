@@ -15,8 +15,9 @@ import difflib
 import datetime as dt
 import time
 import uuid
+from io import BytesIO
 from pathlib import Path
-from typing import List, Tuple, Optional
+from typing import BinaryIO, List, Tuple, Optional, Union
 
 from docx import Document as DocumentOpen
 from docx.document import Document as _DocumentClass
@@ -29,6 +30,28 @@ import docx_revisions  # noqa: F401
 from docx_revisions import RevisionParagraph
 from docx_revisions._helpers import revision_attrs, next_revision_id
 from docx.oxml.parser import OxmlElement
+
+# ---------------------------------------------------------------------------
+#  Document-source type: accept str path, Path, raw bytes, or file-like object
+# ---------------------------------------------------------------------------
+
+DocSource = Union[str, Path, bytes, BinaryIO]
+
+
+def _open_document(source: DocSource):
+    """Open a python-docx Document from *source*.
+
+    Accepts:
+        * ``str`` / ``Path``  -- file path (opened on disk)
+        * ``bytes``           -- raw .docx content (wrapped in ``BytesIO``)
+        * ``BinaryIO``        -- any file-like object with a ``.read()`` method
+    """
+    if isinstance(source, (str, Path)):
+        return DocumentOpen(str(source))
+    if isinstance(source, bytes):
+        return DocumentOpen(BytesIO(source))
+    # Assume file-like object (BinaryIO) with .read()
+    return DocumentOpen(source)
 
 # ---------------------------------------------------------------------------
 #  Constants
@@ -98,45 +121,58 @@ def _nearest_non_empty(items, index: int, direction: int) -> str:
 
 
 def compare_documents_to(
-    old_path: str | Path,
-    new_path: str | Path,
+    old_doc: DocSource,
+    new_doc: DocSource,
     output_path: str | Path,
     author: str = DEFAULT_AUTHOR,
 ) -> None:
-    """Compare old_path to new_path and save the result (with tracked
-    changes applied to the old document) to output_path."""
-    old_doc = DocumentOpen(str(old_path))
-    new_doc = DocumentOpen(str(new_path))
-    _diff_document(old_doc, new_doc, author=author)
-    old_doc.save(str(output_path))
+    """Compare old_doc to new_doc and save the result (with tracked
+    changes applied to the old document) to output_path.
+
+    Accepts file paths (str, Path), raw bytes, or file-like objects
+    (BytesIO) for the input documents. The output is always saved to a
+    file on disk.
+    """
+    old_document = _open_document(old_doc)
+    new_document = _open_document(new_doc)
+    _diff_document(old_document, new_document, author=author)
+    old_document.save(str(output_path))
 
 
 def compare_documents(
-    old_path: str | Path,
-    new_path: str | Path,
+    old_doc: DocSource,
+    new_doc: DocSource,
     author: str = DEFAULT_AUTHOR,
 ) -> str:
-    """Compare two documents and save the diff alongside the old file.
-    Returns the output path."""
-    output_name = f"{Path(old_path).stem}.compared.docx"
-    output_path = Path(old_path).parent / output_name
-    compare_documents_to(old_path, new_path, output_path, author=author)
+    """Compare two documents and save the diff alongside the old file on
+    disk (or to the current directory when given in-memory sources).
+    Returns the output path.
+
+    Accepts file paths (str, Path), raw bytes, or file-like objects
+    (BytesIO) for the input documents.
+    """
+    output_name = f"{Path(old_doc).stem}.compared.docx" if isinstance(old_doc, (str, Path)) else "compared.docx"
+    output_path = Path(old_doc).parent / output_name if isinstance(old_doc, (str, Path)) else Path.cwd() / output_name
+    compare_documents_to(old_doc, new_doc, output_path, author=author)
     return str(output_path)
 
 
 def collect_document_changes(
-    old_path: str | Path,
-    new_path: str | Path,
+    old_doc: DocSource,
+    new_doc: DocSource,
     author: str = DEFAULT_AUTHOR,
 ) -> list:
     """Compare two documents and return a list of change-record dicts
     (JSON-serializable) describing every tracked change. This does NOT
     mutate or save anything -- use it to inspect/export diffs as JSON.
+
+    Accepts file paths (str, Path), raw bytes, or file-like objects
+    (BytesIO) for the input documents.
     """
-    old_doc = DocumentOpen(str(old_path))
-    new_doc = DocumentOpen(str(new_path))
+    old_document = _open_document(old_doc)
+    new_document = _open_document(new_doc)
     changes: list = []
-    _diff_document(old_doc, new_doc, author=author, changes=changes)
+    _diff_document(old_document, new_document, author=author, changes=changes)
     return changes
 
 # ---------------------------------------------------------------------------
