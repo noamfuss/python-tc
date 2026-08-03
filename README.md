@@ -71,6 +71,37 @@ out_path = compare_documents("old.docx", "new.docx", author="Jane Doe")
 compare_documents_to("old.docx", "new.docx", "result.docx", author="Jane Doe")
 ```
 
+### In-memory mode (read-only file systems)
+
+All input sources (`str`/`Path` paths, raw `bytes`, `BytesIO`) work in every
+function. For environments with a **read-only file system** (serverless,
+containers, Lambda), `compare_documents_to` also accepts an output **buffer**
+or no output target at all — zero disk I/O:
+
+```python
+from io import BytesIO
+from docx_diff import compare_documents_to, compare_documents
+
+old = open("old.docx", "rb").read()   # or any bytes / BytesIO source
+new = open("new.docx", "rb").read()
+
+# Option A: write the result into a BytesIO buffer (rewound to position 0)
+buf = BytesIO()
+compare_documents_to(old, new, buf, author="Jane Doe")
+result_bytes = buf.read()
+
+# Option B: no output target -> the compared .docx is returned as bytes
+result_bytes = compare_documents_to(old, new, None, author="Jane Doe")
+
+# compare_documents returns bytes for in-memory inputs (no cwd write)
+result_bytes = compare_documents(old, new, author="Jane Doe")
+```
+
+`compare_documents_to` returns `None` when given a path or buffer, and the
+compared `.docx` as `bytes` when given `None`. With path inputs,
+`compare_documents` still writes `<old>.compared.docx` next to the old file
+and returns the output path.
+
 ### JSON change export
 
 `collect_document_changes(old, new, author="Compare Tool")` compares the two

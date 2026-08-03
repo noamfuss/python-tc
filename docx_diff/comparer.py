@@ -123,38 +123,63 @@ def _nearest_non_empty(items, index: int, direction: int) -> str:
 def compare_documents_to(
     old_doc: DocSource,
     new_doc: DocSource,
-    output_path: str | Path,
+    output_path: str | Path | BinaryIO | None = None,
     author: str = DEFAULT_AUTHOR,
-) -> None:
+) -> bytes | None:
     """Compare old_doc to new_doc and save the result (with tracked
     changes applied to the old document) to output_path.
 
     Accepts file paths (str, Path), raw bytes, or file-like objects
-    (BytesIO) for the input documents. The output is always saved to a
-    file on disk.
+    (BytesIO) for the input documents.
+
+    The output target can be:
+        * ``str`` / ``Path``  -- file path on disk (returns ``None``)
+        * ``BinaryIO``        -- any writable file-like object such as a
+          ``BytesIO``; the buffer is filled and rewound to position 0 so
+          it can be read directly (returns ``None``)
+        * ``None``            -- fully in-memory: no filesystem access,
+          the compared .docx is returned as ``bytes``
+
+    The ``None`` mode makes this usable on read-only file systems (e.g.
+    serverless / containerized environments) with bytes or BytesIO inputs.
     """
     old_document = _open_document(old_doc)
     new_document = _open_document(new_doc)
     _diff_document(old_document, new_document, author=author)
-    old_document.save(str(output_path))
+    if output_path is None:
+        buf = BytesIO()
+        old_document.save(buf)
+        return buf.getvalue()
+    if isinstance(output_path, (str, Path)):
+        old_document.save(str(output_path))
+        return None
+    # file-like output buffer (BinaryIO)
+    old_document.save(output_path)
+    if hasattr(output_path, "seek"):
+        output_path.seek(0)
+    return None
 
 
 def compare_documents(
     old_doc: DocSource,
     new_doc: DocSource,
     author: str = DEFAULT_AUTHOR,
-) -> str:
+) -> str | bytes:
     """Compare two documents and save the diff alongside the old file on
-    disk (or to the current directory when given in-memory sources).
-    Returns the output path.
+    disk (or return the compared .docx as ``bytes`` for in-memory sources).
 
-    Accepts file paths (str, Path), raw bytes, or file-like objects
-    (BytesIO) for the input documents.
+    * Path inputs (str, Path)  -> writes ``<old>.compared.docx`` next to
+      the old file, returns the output path as ``str``.
+    * In-memory inputs (bytes, BinaryIO) -> no filesystem access; the
+      compared .docx is returned as ``bytes`` (read-only-FS safe).
     """
-    output_name = f"{Path(old_doc).stem}.compared.docx" if isinstance(old_doc, (str, Path)) else "compared.docx"
-    output_path = Path(old_doc).parent / output_name if isinstance(old_doc, (str, Path)) else Path.cwd() / output_name
-    compare_documents_to(old_doc, new_doc, output_path, author=author)
-    return str(output_path)
+    if isinstance(old_doc, (str, Path)):
+        output_path = Path(old_doc).parent / f"{Path(old_doc).stem}.compared.docx"
+        compare_documents_to(old_doc, new_doc, output_path, author=author)
+        return str(output_path)
+    result = compare_documents_to(old_doc, new_doc, None, author=author)
+    assert result is not None  # output_path=None always returns bytes
+    return result
 
 
 def collect_document_changes(
